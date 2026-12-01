@@ -25,9 +25,15 @@ return function(Env)
 		return true
 	end
 
-	function B.Is(userId)
+	function B.Is(userId, username) -- entries with a userId match by id only; entries without one (added by username) match the account name, case-insensitive
+		local uname = type(username) == "string" and username:lower() or nil
 		for _, e in ipairs(B.List) do
-			if tonumber(e.userId) == userId then return true, e end
+			local eid = tonumber(e.userId)
+			if eid then
+				if eid == userId then return true, e end
+			elseif uname and type(e.username) == "string" and e.username:lower() == uname then
+				return true, e
+			end
 		end
 		return false
 	end
@@ -38,7 +44,7 @@ return function(Env)
 	end
 
 	function B.Enforce() -- kicks the local player when listed
-		local hit, e = B.Is(Env.Player.UserId)
+		local hit, e = B.Is(Env.Player.UserId, Env.Player.Name)
 		if hit then pcall(function() Env.Player:Kick(B.KickText(e)) end) end
 		return hit
 	end
@@ -46,7 +52,7 @@ return function(Env)
 	-- call first thing on startup: returns true when the local player may NOT use the script
 	function B.CheckSelf()
 		B.Fetch()
-		local hit, e = B.Is(Env.Player.UserId)
+		local hit, e = B.Is(Env.Player.UserId, Env.Player.Name)
 		if hit then warn("[Blacklist] you are blacklisted from this script" .. (e.reason and (": " .. tostring(e.reason)) or "")); B.Enforce() end
 		return hit
 	end
