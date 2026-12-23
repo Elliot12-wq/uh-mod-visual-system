@@ -43,17 +43,35 @@ return function(Env)
 		return "BLACKLISTED by the " .. who
 	end
 
+	-- own identity comes from Util.Guard.Identity (see there), never from plain Env.Player reads, which an __index hook can forge
+	local function identity()
+		local G = Env.Guard
+		if G and G.Identity then return G.Identity() end
+		local p = cloneref and cloneref(Env.Player) or Env.Player -- older main script without G.Identity
+		return {userId = p.UserId, name = tostring(p), ids = {p.UserId}, verified = false, trusted = true, ref = p}
+	end
+
+	local function selfEntry(id) -- every account id observed for this client, then the account name
+		for _, uid in ipairs(id.ids) do
+			local hit, e = B.Is(uid)
+			if hit then return true, e end
+		end
+		return B.Is(nil, id.name)
+	end
+
 	function B.Enforce() -- kicks the local player when listed
-		local hit, e = B.Is(Env.Player.UserId, Env.Player.Name)
-		if hit then pcall(function() Env.Player:Kick(B.KickText(e)) end) end
-		return hit
+		local id = identity()
+		local hit, e = selfEntry(id)
+		if hit then pcall(function() (id.ref or Env.Player):Kick(B.KickText(e)) end) end
+		if (hit or not id.trusted) and Env.Guard and Env.Guard.Halt then pcall(Env.Guard.Halt) end -- also covers a blocked Kick
+		return hit, e
 	end
 
 	-- call first thing on startup: returns true when the local player may NOT use the script
 	function B.CheckSelf()
 		B.Fetch()
-		local hit, e = B.Is(Env.Player.UserId, Env.Player.Name)
-		if hit then warn("[Blacklist] you are blacklisted from this script" .. (e.reason and (": " .. tostring(e.reason)) or "")); B.Enforce() end
+		local hit, e = B.Enforce()
+		if hit then warn("[Blacklist] you are blacklisted from this script" .. (e.reason and (": " .. tostring(e.reason)) or "")) end
 		return hit
 	end
 
@@ -74,9 +92,11 @@ return function(Env)
 	local function post(path, extra)
 		if not Env.Request then return false, "executor has no request()" end
 		if not (Env.IsOwner and Env.IsOwner()) then return false, "owner / co-owner only" end
-		local body = {room = Env.Room, by = Env.Player.Name, byId = Env.Player.UserId}
+		local me = identity()
+		if not (me.trusted and me.userId) then return false, "your account identity could not be verified" end
+		local body = {room = Env.Room, by = me.name, byId = me.userId}
 		for k, v in pairs(extra) do body[k] = v end
-		if body.banDevice or path == "/blacklist" or path:sub(1, 8) == "/device/" then -- permanent device bans (and an OWNER blacklisting a verified moderator) also use the owner secret set on the backend (read from UhBannerConfig.OwnerKey, never stored in this script)
+		if body.banDevice or path == "/blacklist" or path == "/unblacklist" or path:sub(1, 8) == "/device/" then -- permanent device bans (and an OWNER blacklisting a verified moderator) also use the owner secret set on the backend (read from UhBannerConfig.OwnerKey, never stored in this script)
 			local okC, c = pcall(function() return (getgenv and getgenv().UhBannerConfig or {}).OwnerKey end)
 			if okC and type(c) == "string" and c ~= "" then body.key = c end
 		end

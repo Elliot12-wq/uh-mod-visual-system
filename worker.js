@@ -216,6 +216,8 @@ export class Room {
       if (!ID.test(by) || !ID.test(target)) return j(400, { error: "bad" });
       if (!(await this.ownerOk(by, b.key))) return j(403, { error: "owner / co-owner only" });
       if (!this.env.GITHUB_TOKEN) return j(503, { error: "GITHUB_TOKEN is not set on the backend" });
+      // byId is only a claim. With it alone anyone could lift their own permanent blacklist, so removal also needs the backend secret.
+      if (p === "/unblacklist" && this.env.OWNER_KEY && !same(typeof b.key === "string" ? b.key : "", this.env.OWNER_KEY)) return j(403, { error: "owner secret required (UhBannerConfig.OwnerKey)" });
       if (p === "/blacklist" && target === by) return j(403, { error: "immune" });
       if (p === "/blacklist" && (await this.modIds()).has(target)) { // OWNER-only override: the roles.json OWNER may blacklist a plain verified moderator (never an owner / co-owner); the owner secret is required whenever the backend has one
         const k = this.env.OWNER_KEY || "";
@@ -302,21 +304,28 @@ export class Room {
     this.lastGuard.set(id, now);
     const gv = Math.floor(Number(b.gv)) || 0, min = Math.floor(Number(this.env.GUARD_MIN_VERSION)) || 1;
     if (gv < min) return j(200, { ok: true, nonce, allow: false, reason: "rejected" }); // explicit rejection of an outdated / non-official script copy
+    // userId / alt are UNAUTHENTICATED client claims: the nonce echo proves nothing about the Roblox account, and a hand-written request can
+    // claim any id. Server-side identity would need Roblox OAuth or a similar proof of account ownership.
+    // verified = the client's independent identity sources agreed. An unverified claim is still hit by pending bans, but never writes a
+    // device link (links decide which devices get banned or protected) and never consumes a pending ban.
+    const verified = gv < 2 || b.verified === true; // gv < 2 = old script copies, which GUARD_MIN_VERSION=2 rejects
+    const ids = [...new Set([id, ...(Array.isArray(b.alt) ? b.alt.slice(0, 3).map(String).filter((x) => ID.test(x)) : [])])];
     let device = "none"; // none = no usable id from this client (never a ban), off = backend not configured for device bans, ok = checked
     const hw = normHwid(b.hwid);
     if (hw && this.env.DEVICE_HMAC_SECRET) {
-      const h = await this.hmac(hw), g = await this.st.get(["db:" + h, "dl:" + id, "da:" + id]), links = g.get("dl:" + id) || [];
+      const h = await this.hmac(hw), g = await this.st.get(["db:" + h, "dl:" + id, ...ids.map((i) => "da:" + i)]), links = g.get("dl:" + id) || [];
       if (g.get("db:" + h)) return j(200, { ok: true, nonce, allow: false, reason: "device_banned" });
-      if (!links.includes(h)) { // new device for this account: one write, only when it is new, limited per IP so the store cannot be flooded
+      if (verified && !links.includes(h)) { // new device for this account: one write, only when it is new, limited per IP so the store cannot be flooded
         const ip = req.headers.get("X-Ip") || "", rec = this.devIp.get(ip);
         if (this.devIp.size > 2000) this.devIp.clear();
         if (!rec || now - rec.t > 3600000) this.devIp.set(ip, { t: now, n: 1 }); else rec.n++;
         if (this.devIp.get(ip).n <= DEV_IP_PER_HOUR) await this.st.put("dl:" + id, [...links, h].slice(-DEV_LINK_MAX));
       }
-      const flag = g.get("da:" + id);
-      if (flag) { // the owner banned this account's device before one was on record: the first device it shows up with is banned now
-        await this.st.delete("da:" + id);
-        if ((await this.banHash(h, flag.by, id, await this.protectedHashes())) === "banned") return j(200, { ok: true, nonce, allow: false, reason: "device_banned" });
+      for (const i of ids) { // the owner banned this account's device before one was on record: the first device it shows up with is banned now
+        const flag = g.get("da:" + i);
+        if (!flag) continue;
+        if (verified) await this.st.delete("da:" + i);
+        if ((await this.banHash(h, flag.by, i, await this.protectedHashes())) === "banned") return j(200, { ok: true, nonce, allow: false, reason: "device_banned" });
       }
       device = "ok";
     } else if (hw) device = "off";
