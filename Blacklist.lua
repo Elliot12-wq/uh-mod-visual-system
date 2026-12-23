@@ -61,6 +61,7 @@ return function(Env)
 
 	function B.Enforce() -- kicks the local player when listed
 		local id = identity()
+		if id.spoofed then return true, {reason = "account identity spoofing"} end -- Util.Guard reports, kicks and halts
 		local hit, e = selfEntry(id)
 		if hit then pcall(function() (id.ref or Env.Player):Kick(B.KickText(e)) end) end
 		if (hit or not id.trusted) and Env.Guard and Env.Guard.Halt then pcall(Env.Guard.Halt) end -- also covers a blocked Kick
@@ -82,7 +83,8 @@ return function(Env)
 			local rounds = 0
 			while B.Watching do
 				for _ = 1, 80 do if not B.Watching then return end task.wait(0.25) end
-				if B.Fetch() then B.Enforce() end
+				B.Fetch()
+				B.Enforce() -- identity is re-checked even when the list cannot be refreshed
 				rounds += 1
 				if rounds % 15 == 0 and Env.Guard and Env.Guard.Recheck then pcall(Env.Guard.Recheck) end -- device ban / backend handshake re-check about every 5 min (a failed request never bans anyone)
 			end

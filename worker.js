@@ -27,9 +27,10 @@ const normHwid = (v) => { // same normalisation as Util.Guard.Norm in the script
 };
 const OWNER_NAMES = ["kingbaconnon19", "helloman1_23"];
 const BROADCAST_USER = "Kingbaconnon19"; // the only account name /send accepts (same check the Lua owner panel uses)
-const POST_LIMIT = { "/banner": 2048, "/clear": 2048, "/mod": 2048, "/alt": 1024, "/verify": 1024, "/blacklist": 2048, "/unblacklist": 2048, "/send": 4096, "/guard": 1024, "/device/ban": 2048, "/device/unban": 2048 };
+const POST_LIMIT = { "/banner": 2048, "/clear": 2048, "/mod": 2048, "/alt": 1024, "/verify": 1024, "/blacklist": 2048, "/unblacklist": 2048, "/send": 4096, "/guard": 1024, "/device/ban": 2048, "/device/unban": 2048, "/spoof/reports": 1024 };
 const GET_ROOM = new Set(["/banners", "/commands", "/alt"]);
-const META_PATHS = new Set(["/verify", "/blacklist", "/unblacklist", "/guard", "/device/ban", "/device/unban"]);
+const META_PATHS = new Set(["/verify", "/blacklist", "/unblacklist", "/guard", "/device/ban", "/device/unban", "/spoof/reports"]);
+const SPOOF_IP_PER_HOUR = 5, SPOOF_MAX = 500; // identity spoof reports: per-IP rate and stored records
 const s = (v, n) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, n);
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const ni = (v, lo, hi, d) => { v = Math.round(Number(v)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
@@ -81,7 +82,7 @@ export class Room {
     this.dirty = false; this.blLock = Promise.resolve();
     this.lastCmd = new Map(); this.lastAlt = new Map(); this.lastVerify = new Map(); this.nameIds = new Map(); this.rost = null;
     this.mods = { ids: new Set(), at: 0 }; this.lastBc = 0;
-    this.lastGuard = new Map(); this.devIp = new Map(); this.hk = null; // meta only: /guard rate limit, new-device-link limiter per IP, cached HMAC key
+    this.lastGuard = new Map(); this.devIp = new Map(); this.spIp = new Map(); this.hk = null; // meta only: /guard rate limit, new-device-link limiter per IP, cached HMAC key
     state.blockConcurrencyWhile(async () => {
       const g = await this.st.get(["m", "c", "a", "claims", "owners", "bc"]);
       this.bc = g.get("bc") || { last: 0, msgs: [] }; // "~bc" only: owner broadcast, last id + the newest BC_KEEP announcements [{id, text}]
@@ -196,7 +197,15 @@ export class Room {
   async meta(req, p) {
     if (p === "/_/mods") return j(200, { ids: [...(await this.modIds())] });
     const b = await req.json(), now = Date.now();
-    if (p === "/guard") return this.guard(req, b, now);
+    if (p === "/guard") {
+      if (b.violation === "identity_spoof") await this.recordSpoof(req, b, now); // then the normal handshake, so pending and existing device bans still apply
+      return this.guard(req, b, now);
+    }
+    if (p === "/spoof/reports") { // owner secret only
+      const k = this.env.DEVICE_BAN_KEY || this.env.OWNER_KEY || "";
+      if (k === "" || !same(typeof b.key === "string" ? b.key : "", k)) return j(403, { error: "owner secret required" });
+      return j(200, { ok: true, reports: [...(await this.st.list({ prefix: "sp:", limit: SPOOF_MAX })).values()] });
+    }
     if (p === "/device/ban" || p === "/device/unban") return this.deviceAdmin(p, b, now);
     if (p === "/_/override") return j(200, { ok: await this.ownerMayHit(b.by, b.target) }); // used by room instances: may the roles.json OWNER `by` act on the plain verified moderator `target`?
     if (p === "/_/auth") { // used by room instances: mode "owner" (owner id / owner key) or anything else = moderator (owner or one-time key)
@@ -217,7 +226,8 @@ export class Room {
       if (!(await this.ownerOk(by, b.key))) return j(403, { error: "owner / co-owner only" });
       if (!this.env.GITHUB_TOKEN) return j(503, { error: "GITHUB_TOKEN is not set on the backend" });
       // byId is only a claim. With it alone anyone could lift their own permanent blacklist, so removal also needs the backend secret.
-      if (p === "/unblacklist" && this.env.OWNER_KEY && !same(typeof b.key === "string" ? b.key : "", this.env.OWNER_KEY)) return j(403, { error: "owner secret required (UhBannerConfig.OwnerKey)" });
+      // the same holds for adding: otherwise anyone who knows an owner's public userId could blacklist other people.
+      if (this.env.OWNER_KEY && !same(typeof b.key === "string" ? b.key : "", this.env.OWNER_KEY)) return j(403, { error: "owner secret required (UhBannerConfig.OwnerKey)" });
       if (p === "/blacklist" && target === by) return j(403, { error: "immune" });
       if (p === "/blacklist" && (await this.modIds()).has(target)) { // OWNER-only override: the roles.json OWNER may blacklist a plain verified moderator (never an owner / co-owner); the owner secret is required whenever the backend has one
         const k = this.env.OWNER_KEY || "";
@@ -295,6 +305,25 @@ export class Room {
       if (target === by || (await this.modIds()).has(target)) return j(403, { error: "immune" });
       return j(200, { ok: true, device: await this.deviceBan(target, by) });
     } catch (err) { return j(502, { error: String((err && err.message) || err).slice(0, 120) }); }
+  }
+  // Every field of a spoof report is an unauthenticated client claim, so it NEVER edits blacklist.json: a hand-written request could name anyone.
+  // Device ids differ: the raw value is not public, so a forged report can realistically only ban the forger's own device.
+  // The automatic device ban is off until SPOOF_DEVICE_BAN = "1", so false positives can be reviewed first. Lift one with /device/unban.
+  async recordSpoof(req, b, now) {
+    const ip = req.headers.get("X-Ip") || "";
+    if (this.spIp.size > 2000) this.spIp.clear();
+    const rec = this.spIp.get(ip);
+    if (!rec || now - rec.t > 3600000) this.spIp.set(ip, { t: now, n: 1 });
+    else if (++rec.n > SPOOF_IP_PER_HOUR) return;
+    const id = String(b.userId), known = ID.test(id), name = s(b.name, 20);
+    if (!known && !name) return;
+    let device = "not banned";
+    const hw = normHwid(b.hwid);
+    if (this.env.SPOOF_DEVICE_BAN === "1" && this.env.DEVICE_HMAC_SECRET && hw && known && b.verified === true && !(await this.modIds()).has(id))
+      device = await this.banHash(await this.hmac(hw), "spoof-report", id, await this.protectedHashes()); // "banned" | "exists" | "protected"
+    const key = "sp:" + (known ? id : "name:" + name.toLowerCase()), prev = await this.st.get(key);
+    if (!prev && (await this.st.list({ prefix: "sp:", limit: SPOOF_MAX })).size >= SPOOF_MAX) return;
+    await this.st.put(key, { userId: known ? id : null, name, detail: s(b.detail, 100), first: prev ? prev.first : now, last: now, count: prev ? prev.count + 1 : 1, device });
   }
   async guard(req, b, now) { // POST /guard { userId, nonce, gv, hwid? } -> { ok, nonce, allow, reason?, device }
     const id = String(b.userId), nonce = String(b.nonce || "");
