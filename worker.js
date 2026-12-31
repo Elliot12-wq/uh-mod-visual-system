@@ -269,6 +269,32 @@ export class Room {
     await this.st.put("db:" + h, { ts: Date.now(), by: String(by), uid: String(uid) });
     return "banned";
   }
+  async deviceBlacklist() { // userIds of blacklist.json entries with banDevice: true (username-only entries are resolved here); cached 60 s
+    if (this.dbl && Date.now() - this.dbl.at < 60000) return this.dbl.load;
+    const prev = this.dbl ? this.dbl.load : Promise.resolve(new Set()), dbl = { at: Date.now() };
+    this.dbl = dbl;
+    dbl.load = (async () => {
+      const e = this.env, base = `https://raw.githubusercontent.com/${e.GITHUB_REPO || "Elliot12-wq/uh-mod-visual-system"}/${e.GITHUB_BRANCH || "main"}/`;
+      const r = await fetch(base + (e.BLACKLIST_PATH || "blacklist.json") + "?t=" + Date.now(), { cf: { cacheTtl: 0 } });
+      if (!r.ok) throw new Error("blacklist " + r.status);
+      const d = await r.json(), ids = new Set(), names = [];
+      for (const x of Array.isArray(d && d.entries) ? d.entries : []) {
+        if (!x || x.banDevice !== true) continue;
+        const id = Math.floor(Number(x.userId)) || 0, n = typeof x.username === "string" ? x.username.toLowerCase() : "";
+        if (id > 0) ids.add(String(id));
+        else if (/^[0-9a-z_]{3,20}$/.test(n)) names.push(n);
+      }
+      const todo = names.filter((n) => !this.nameIds.has(n)).slice(0, 100);
+      if (todo.length) {
+        const u = await fetch("https://users.roblox.com/v1/usernames/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ usernames: todo, excludeBannedUsers: false }) });
+        if (!u.ok) throw new Error("users " + u.status);
+        for (const x of (await u.json()).data || []) this.nameIds.set(String(x.requestedUsername || x.name).toLowerCase(), String(x.id));
+      }
+      for (const n of names) if (this.nameIds.has(n)) ids.add(this.nameIds.get(n));
+      return ids;
+    })().catch(() => { dbl.at = Date.now() - 45000; return prev; }); // keep the last good list, retry in ~15 s
+    return dbl.load;
+  }
   async deviceBan(target, by) {
     const links = (await this.st.get("dl:" + target)) || [];
     if (!links.length) { await this.st.put("da:" + target, { ts: Date.now(), by: String(by) }); return { status: "pending", linked: 0 }; }
@@ -341,6 +367,12 @@ export class Room {
     const ids = [...new Set([id, ...(Array.isArray(b.alt) ? b.alt.slice(0, 3).map(String).filter((x) => ID.test(x)) : [])])];
     let device = "none"; // none = no usable id from this client (never a ban), off = backend not configured for device bans, ok = checked
     const hw = normHwid(b.hwid);
+    const flagged = await this.deviceBlacklist(), listed = ids.find((i) => flagged.has(i));
+    if (listed && !(await this.modIds()).has(listed)) { // blacklisted with banDevice: ban whatever device this account launches from
+      if (hw && this.env.DEVICE_HMAC_SECRET && (await this.banHash(await this.hmac(hw), "blacklist", listed, await this.protectedHashes())) !== "protected")
+        return j(200, { ok: true, nonce, allow: false, reason: "device_banned" });
+      return j(200, { ok: true, nonce, allow: false, reason: "rejected" });
+    }
     if (hw && this.env.DEVICE_HMAC_SECRET) {
       const h = await this.hmac(hw), g = await this.st.get(["db:" + h, "dl:" + id, ...ids.map((i) => "da:" + i)]), links = g.get("dl:" + id) || [];
       if (g.get("db:" + h)) return j(200, { ok: true, nonce, allow: false, reason: "device_banned" });

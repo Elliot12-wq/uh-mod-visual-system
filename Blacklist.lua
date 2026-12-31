@@ -59,10 +59,27 @@ return function(Env)
 		return B.Is(nil, id.name)
 	end
 
+	-- banDevice entries: send the device id to /guard BEFORE the kick, so the ban does not depend on the startup handshake order
+	local function reportDevice(id)
+		if B.DeviceSent or not (Env.Request and gethwid) then return end
+		local okH, hw = pcall(gethwid)
+		if not okH or type(hw) ~= "string" then return end
+		local ok, res = pcall(Env.Request, {
+			Url = Env.Backend .. "/guard", Method = "POST",
+			Headers = {["Content-Type"] = "application/json"},
+			Body = Env.HttpService:JSONEncode({
+				userId = id.userId or id.ids[1], alt = id.ids, hwid = hw, gv = 2, verified = id.verified == true,
+				nonce = (Env.HttpService:GenerateGUID(false):gsub("-", ""):lower()),
+			}),
+		})
+		if ok and type(res) == "table" and res.StatusCode == 200 then B.DeviceSent = true end
+	end
+
 	function B.Enforce() -- kicks the local player when listed
 		local id = identity()
 		if id.spoofed then return true, {reason = "account identity spoofing"} end -- Util.Guard reports, kicks and halts
 		local hit, e = selfEntry(id)
+		if hit and e.banDevice == true then pcall(reportDevice, id) end
 		if hit then pcall(function() (id.ref or Env.Player):Kick(B.KickText(e)) end) end
 		if (hit or not id.trusted) and Env.Guard and Env.Guard.Halt then pcall(Env.Guard.Halt) end -- also covers a blocked Kick
 		return hit, e
